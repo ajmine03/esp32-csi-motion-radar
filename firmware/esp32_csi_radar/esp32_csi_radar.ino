@@ -39,14 +39,16 @@ static uint8_t routerMac[6] = {0};
 static volatile bool macReady = false;
 static volatile uint32_t csiCaptured = 0;
 static volatile uint32_t csiDropped = 0;
+static uint32_t udpRxCount = 0;
+static unsigned long lastRxMs = 0;
 
 static WiFiUDP udp;
 static IPAddress laptopIP;
 static bool haveLaptop = false;
 static unsigned long lastStatsMs = 0;
 
-// Runs in the WiFi driver task: keep fast, non-blocking, and free of Serial/UDP I/O.
-static void IRAM_ATTR csi_cb(void* ctx, wifi_csi_info_t* info) {
+// Runs in the WiFi driver task (not a hardware ISR): keep fast, non-blocking, and free of Serial/UDP I/O.
+static void csi_cb(void* ctx, wifi_csi_info_t* info) {
   (void)ctx;
   if (!info || !info->buf || !macReady || !csiQueue) return;
   if (memcmp(info->mac, routerMac, 6) != 0) return;
@@ -115,6 +117,7 @@ static void connectWiFi() {
 
   memcpy(routerMac, WiFi.BSSID(), 6);
   macReady = true;
+  esp_wifi_set_ps(WIFI_PS_NONE);  // Ensure modem sleep stays fully disabled
 
   Serial.printf("\n[WiFi] Connected! ESP32_IP=%s  ch=%d  RSSI=%d dBm\n",
                 WiFi.localIP().toString().c_str(),
@@ -181,6 +184,8 @@ void loop() {
   uint8_t tmp[32];
   while (udp.parsePacket() > 0) {
     udp.read(tmp, sizeof(tmp));
+    udpRxCount++;
+    lastRxMs = millis();
     IPAddress ip = udp.remoteIP();
     if (!haveLaptop || ip != laptopIP) {
       laptopIP = ip;
@@ -190,23 +195,38 @@ void loop() {
     }
   }
 
-  // Forward queued CSI frames to the laptop
+  // Forward up to 16 queued CSI frames per loop tick so WiFi/UDP stays responsive
   csi_frame_t f;
-  while (haveLaptop && xQueueReceive(csiQueue, &f, 0) == pdTRUE) {
+  int sent = 0;
+  while (haveLaptop && sent < 16 && xQueueReceive(csiQueue, &f, 0) == pdTRUE) {
     udp.beginPacket(laptopIP, REPLY_PORT);
     udp.write(reinterpret_cast<const uint8_t*>(&f), 2 + f.n);
     udp.endPacket();
+    sent++;
   }
 
   // Periodic health log every 5 seconds
   if (millis() - lastStatsMs >= 5000) {
     lastStatsMs = millis();
-    Serial.printf("[STAT] IP=%s RSSI=%d csi_rx=%lu csi_drop=%lu laptop=%s\n",
+    Serial.printf("[STAT] IP=%s RSSI=%d udp_rx=%lu csi_rx=%lu csi_drop=%lu laptop=%s\n",
                   WiFi.localIP().toString().c_str(),
                   WiFi.RSSI(),
+                  static_cast<unsigned long>(udpRxCount),
                   static_cast<unsigned long>(csiCaptured),
                   static_cast<unsigned long>(csiDropped),
                   haveLaptop ? laptopIP.toString().c_str() : "none");
+  }
+
+  // Watchdog: if streaming stalled (no UDP pings for >6s), refresh WiFi + CSI
+  if (haveLaptop && lastRxMs > 0 && (millis() - lastRxMs > 6000)) {
+    Serial.println("[WDG] UDP ping stall detected (>6s), refreshing WiFi + CSI...");
+    macReady = false;
+    WiFi.disconnect(false);
+    delay(200);
+    connectWiFi();
+    initCSI();
+    udp.begin(LISTEN_PORT);
+    lastRxMs = millis();
   }
 
   // Auto-reconnect if WiFi drops
@@ -221,6 +241,7 @@ void loop() {
     if (WiFi.status() == WL_CONNECTED) {
       memcpy(routerMac, WiFi.BSSID(), 6);
       macReady = true;
+      esp_wifi_set_ps(WIFI_PS_NONE);
       Serial.printf("[WiFi] Reconnected! ESP32_IP=%s RSSI=%d dBm\n",
                     WiFi.localIP().toString().c_str(), WiFi.RSSI());
     }
