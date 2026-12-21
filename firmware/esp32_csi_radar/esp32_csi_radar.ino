@@ -72,7 +72,14 @@ static void IRAM_ATTR csi_cb(void* ctx, wifi_csi_info_t* info) {
   }
 }
 
+static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    Serial.printf("\n[WiFi] Disconnected, reason=%d\n", info.wifi_sta_disconnected.reason);
+  }
+}
+
 static void connectWiFi() {
+  WiFi.onEvent(onWiFiEvent);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);  // Disable modem sleep for steady CSI timing
 
