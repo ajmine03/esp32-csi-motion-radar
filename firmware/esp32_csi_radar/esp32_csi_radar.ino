@@ -99,6 +99,8 @@ static void connectWiFi() {
   WiFi.scanDelete();
 
   Serial.printf("[WiFi] Connecting to '%s'", WIFI_SSID);
+  // Negotiate 802.11b/g (no HT/A-MPDU) so the router keeps sending clean LLTF frames.
+  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 
 #ifdef CONFIG_IDF_TARGET_ESP32C3
@@ -222,11 +224,11 @@ void loop() {
                   haveLaptop ? laptopIP.toString().c_str() : "none");
   }
 
-  // Track CSI progress; if UDP pings arrive but CSI stalls >2s, re-arm CSI callback
+  // Track CSI progress; if UDP pings arrive but CSI stalls >5s, re-arm CSI callback
   if (csiCaptured != lastCsiSeen) {
     lastCsiSeen = csiCaptured;
     lastCsiMs = millis();
-  } else if (haveLaptop && (millis() - lastRxMs < 2000) && (millis() - lastCsiMs > 2000)) {
+  } else if (haveLaptop && (millis() - lastRxMs < 2000) && (millis() - lastCsiMs > 5000)) {
     Serial.println("[WDG] CSI stalled while UDP alive, re-arming CSI...");
     esp_wifi_set_csi(false);
     initCSI();
