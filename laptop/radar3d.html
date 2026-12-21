@@ -1,0 +1,300 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WiFi Vision</title>
+<style>
+  body { margin: 0; background: #000; overflow: hidden; font-family: -apple-system, Helvetica, sans-serif; color: #cfe; }
+  #hud { position: fixed; top: 26px; left: 0; right: 0; text-align: center; pointer-events: none; }
+  #status { font-size: 46px; font-weight: 800; letter-spacing: 3px; text-shadow: 0 0 20px currentColor; transition: color .3s; }
+  #sub { margin-top: 8px; font-size: 13px; opacity: .65; letter-spacing: 4px; }
+  #meter { position: fixed; left: 32px; bottom: 32px; width: 280px; font-size: 12px; letter-spacing: 2px; opacity: .85; pointer-events: none; }
+  .bar { height: 8px; background: #102018; border-radius: 4px; overflow: hidden; margin-top: 8px; position: relative; }
+  #fill { height: 100%; width: 0; background: linear-gradient(90deg, #2f8, #ff3b3b); transition: width .1s; }
+  #thr { position: absolute; left: 50%; top: 0; width: 2px; height: 100%; background: #f44; }
+  #stats { position: fixed; right: 32px; bottom: 32px; text-align: right; font-size: 13px; opacity: .7; line-height: 1.7; letter-spacing: 1px; pointer-events: none; }
+  #hint { position: fixed; left: 32px; top: 26px; font-size: 11px; opacity: .35; letter-spacing: 1px; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="hud">
+  <div id="status">CONNECTING…</div>
+  <div id="sub">WIFI SENSING · NO CAMERA</div>
+</div>
+<div id="hint">drag to orbit · scroll to zoom · R = auto-rotate · C = recalibrate (keep still 10 s)</div>
+<div id="meter">MOTION SIGNAL<div class="bar"><div id="fill"></div><div id="thr"></div></div></div>
+<div id="stats"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+// ---------- live data from Python ----------
+let D = { state: 'waiting', score: 0, thr: 1, fps: 0, rssi: 0, dev: [], calib_left: 0 };
+const es = new EventSource('/stream');
+es.onmessage = (e) => { D = JSON.parse(e.data); };
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x000000, 0.04);
+const camera = new THREE.PerspectiveCamera(48, innerWidth / innerHeight, 0.1, 100);
+camera.position.set(0, 3.4, 7.0);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 1, 0);
+controls.enableDamping = true;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.35;
+addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === 'r') controls.autoRotate = !controls.autoRotate;
+  if (k === 'c') fetch('/recalibrate');
+});
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 1.15, 0.55, 0.12);
+composer.addPass(bloom);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- room ----------
+const room = new THREE.LineSegments(
+  new THREE.EdgesGeometry(new THREE.BoxGeometry(14, 6, 14)),
+  new THREE.LineBasicMaterial({ color: 0x1c2c66, transparent: true, opacity: 0.6 }));
+room.position.y = 3; scene.add(room);
+const backGrid = new THREE.GridHelper(14, 14, 0x16224f, 0x0d1533);
+backGrid.rotation.x = Math.PI / 2; backGrid.position.set(0, 3, -7); backGrid.scale.set(1, 1, 6 / 14); scene.add(backGrid);
+
+// floor tiles driven by real CSI subcarrier disturbance
+const GRID = 26, SP = 0.52;
+const tileGeo = new THREE.PlaneGeometry(0.3, 0.19); tileGeo.rotateX(-Math.PI / 2);
+const tiles = new THREE.InstancedMesh(tileGeo, new THREE.MeshBasicMaterial({ color: 0xffffff }), GRID * GRID);
+const tilePos = [], tileSc = [], tileSm = new Float32Array(GRID * GRID);
+const m4 = new THREE.Matrix4(), col = new THREE.Color();
+for (let i = 0; i < GRID; i++) for (let j = 0; j < GRID; j++) {
+  const k = i * GRID + j, x = (i - GRID / 2) * SP, z = (j - GRID / 2) * SP;
+  m4.makeTranslation(x, 0.002, z); tiles.setMatrixAt(k, m4);
+  tilePos.push([x, z]); tileSc.push(Math.floor(Math.random() * 64));
+  tiles.setColorAt(k, col.setRGB(0.03, 0.12, 0.03));
+}
+scene.add(tiles);
+
+// sensing dome
+const DOME_R = 3.2;
+scene.add(new THREE.Mesh(new THREE.SphereGeometry(DOME_R, 48, 24, 0, Math.PI * 2, 0, Math.PI / 2),
+  new THREE.MeshBasicMaterial({ color: 0x2a46ff, transparent: true, opacity: 0.025, side: THREE.DoubleSide, depthWrite: false })));
+const domeWire = new THREE.Mesh(new THREE.SphereGeometry(DOME_R, 32, 12, 0, Math.PI * 2, 0, Math.PI / 2),
+  new THREE.MeshBasicMaterial({ color: 0x3355ff, wireframe: true, transparent: true, opacity: 0.025 }));
+scene.add(domeWire);
+const ring = new THREE.Mesh(new THREE.RingGeometry(DOME_R - 0.03, DOME_R + 0.03, 96),
+  new THREE.MeshBasicMaterial({ color: 0x4466ff, transparent: true, opacity: 0.6, side: THREE.DoubleSide }));
+ring.rotation.x = -Math.PI / 2; ring.position.y = 0.01; scene.add(ring);
+
+// router + ESP32 nodes and the WiFi link between them
+const routerPos = new THREE.Vector3(-4.6, 2.2, -4.6), espPos = new THREE.Vector3(4.6, 0.35, 4.0);
+const router = new THREE.Mesh(new THREE.OctahedronGeometry(0.22), new THREE.MeshBasicMaterial({ color: 0x66ddff }));
+router.position.copy(routerPos); scene.add(router);
+const esp = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.06, 0.18), new THREE.MeshBasicMaterial({ color: 0x66ffcc }));
+esp.position.copy(espPos); scene.add(esp);
+const linkMat = new THREE.LineDashedMaterial({ color: 0x33ffaa, dashSize: 0.18, gapSize: 0.12, transparent: true, opacity: 0.3 });
+const link = new THREE.Line(new THREE.BufferGeometry().setFromPoints([routerPos, espPos]), linkMat);
+link.computeLineDistances(); scene.add(link);
+// expanding wave rings from the router
+const waves = [0, 1, 2].map((i) => {
+  const w = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 12),
+    new THREE.MeshBasicMaterial({ color: 0x3399ff, wireframe: true, transparent: true, opacity: 0.0 }));
+  w.position.copy(routerPos); w.userData.off = i / 3; scene.add(w); return w;
+});
+
+// ---------- human figure ----------
+const UP = new THREE.Vector3(0, 1, 0);
+const BONES = [['head','neck'],['neck','pelvis'],['neck','lSh'],['neck','rSh'],['lSh','lEl'],['lEl','lHa'],
+  ['rSh','rEl'],['rEl','rHa'],['pelvis','lHip'],['pelvis','rHip'],['lHip','lKn'],['lKn','lFt'],['rHip','rKn'],['rKn','rFt']];
+const JOINTS = ['neck','lSh','rSh','lEl','rEl','lHa','rHa','pelvis','lHip','rHip','lKn','rKn','lFt','rFt'];
+const cyl = new THREE.CylinderGeometry(1, 1, 1, 8);
+const jointGeo = new THREE.SphereGeometry(0.042, 10, 8);
+const mk = (color, opacity, additive) => {
+  const m = new THREE.MeshBasicMaterial({ color, transparent: true, opacity,
+    blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending, depthWrite: !additive });
+  m.userData.base = opacity; return m;
+};
+
+function poseAt(ph, t, w) {
+  const V = (x, y, z) => new THREE.Vector3(x, y, z), p = {};
+  const a = Math.sin(ph) * 0.55 * w, bob = Math.abs(Math.cos(ph)) * 0.05 * w;
+  const breath = Math.sin(t * 1.6) * 0.014 * (1 - w), py = 0.95 + bob;
+  p.pelvis = V(0, py, 0);
+  p.neck = V(0, py + 0.5 + breath, 0.03 * w);
+  p.head = V(0, py + 0.72 + breath, 0.05 * w);
+  p.lSh = V(0.19, py + 0.47 + breath, 0); p.rSh = V(-0.19, py + 0.47 + breath, 0);
+  p.lHip = V(0.1, py, 0); p.rHip = V(-0.1, py, 0);
+  const leg = (hip, ang, phase) => {
+    const k = Math.max(0, Math.sin(phase)) * 0.9 * w;
+    const knee = hip.clone().add(V(0, -0.45 * Math.cos(ang), 0.45 * Math.sin(ang)));
+    const foot = knee.clone().add(V(0, -0.45 * Math.cos(ang - k), 0.45 * Math.sin(ang - k)));
+    return [knee, foot];
+  };
+  [p.lKn, p.lFt] = leg(p.lHip, a, ph + Math.PI / 2);
+  [p.rKn, p.rFt] = leg(p.rHip, -a, ph - Math.PI / 2);
+  const arm = (sh, ang, side) => {
+    const sway = Math.sin(t * 1.1 + side) * 0.03 * (1 - w), fa = ang + 0.35 * w + 0.1;
+    const el = sh.clone().add(V(side * 0.05, -0.29 * Math.cos(ang), 0.29 * Math.sin(ang) + sway));
+    const ha = el.clone().add(V(side * 0.02, -0.27 * Math.cos(fa), 0.27 * Math.sin(fa)));
+    return [el, ha];
+  };
+  [p.lEl, p.lHa] = arm(p.lSh, -a * 0.8, 1);
+  [p.rEl, p.rHa] = arm(p.rSh, a * 0.8, -1);
+  return p;
+}
+
+function place(m, a, b, r) {
+  const d = b.clone().sub(a), len = d.length();
+  m.position.copy(a).add(b).multiplyScalar(0.5);
+  m.scale.set(r, len, r);
+  m.quaternion.setFromUnitVectors(UP, d.normalize());
+}
+
+class Figure {
+  constructor() {
+    this.g = new THREE.Group(); scene.add(this.g);
+    this.bones = BONES.map(() => {
+      const core = new THREE.Mesh(cyl, mk(0x8dff9a, 0.95, false));
+      const aura = new THREE.Mesh(cyl, mk(0x2bff5a, 0.17, true));
+      this.g.add(core, aura); return { core, aura };
+    });
+    this.joints = JOINTS.map(() => { const m = new THREE.Mesh(jointGeo, mk(0xff2a3a, 1, false)); this.g.add(m); return m; });
+    this.head = new THREE.Mesh(new THREE.SphereGeometry(0.12, 16, 12), mk(0x3bff6a, 0.35, true));
+    this.g.add(this.head);
+  }
+  setOpacity(o) {
+    this.g.visible = o > 0.01;
+    this.g.children.forEach((c) => { c.material.opacity = c.material.userData.base * o; });
+  }
+  update(p, x, z, heading) {
+    this.g.position.set(x, 0, z); this.g.rotation.y = heading;
+    BONES.forEach(([a, b], i) => { place(this.bones[i].core, p[a], p[b], 0.022); place(this.bones[i].aura, p[a], p[b], 0.085); });
+    JOINTS.forEach((n, i) => this.joints[i].position.copy(p[n]));
+    this.head.position.copy(p.head);
+  }
+}
+const person = new Figure();
+const ghosts = [new Figure(), new Figure(), new Figure()];
+const GHOST_O = [0.45, 0.28, 0.15];
+
+// presence pillar (shown when the person is standing still)
+const pillar = new THREE.Mesh(new THREE.CapsuleGeometry(0.42, 1.05, 8, 20), mk(0x5fffd0, 0.3, true));
+const pillarCore = new THREE.Mesh(new THREE.CapsuleGeometry(0.3, 1.0, 8, 20), mk(0x9fffe8, 0.22, true));
+scene.add(pillar, pillarCore);
+
+// ---------- animation state ----------
+const clock = new THREE.Clock();
+let lastMotion = -1e9, w = 0, presence = 0, heading = 0, ph = 0;
+const pos = new THREE.Vector3(0, 0, 0), target = new THREE.Vector3(1.2, 0, 1);
+const history = [];
+const pickTarget = () => { const a = Math.random() * Math.PI * 2, r = 0.5 + Math.random() * 1.9; target.set(Math.cos(a) * r, 0, Math.sin(a) * r); };
+const angDiff = (a, b) => { let d = a - b; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; return d; };
+
+const $status = document.getElementById('status'), $fill = document.getElementById('fill'), $stats = document.getElementById('stats');
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05), now = clock.elapsedTime;
+  const st = D.state, motion = st === 'motion';
+  if (motion) lastMotion = now;
+  const since = now - lastMotion;
+
+  // how much "walking" to show, driven by the real motion score
+  const ratio = D.thr > 0 ? D.score / D.thr : 0;
+  const wT = motion ? Math.min(1, Math.max(0.45, (ratio - 0.8) * 1.4)) : 0;
+  w += (wT - w) * Math.min(1, dt * 3);
+  const live = st === 'motion' || st === 'still';
+  const presT = live ? (since < 20 ? 1 : Math.max(0, 1 - (since - 20) / 5)) : 0;
+  presence += (presT - presence) * Math.min(1, dt * 2);
+
+  // wander inside the dome while moving
+  if (w > 0.05) {
+    const d = target.clone().sub(pos);
+    if (d.length() < 0.3) pickTarget();
+    else {
+      heading += angDiff(Math.atan2(d.x, d.z), heading) * Math.min(1, dt * 4);
+      const sp = 1.0 * w * dt;
+      pos.x += Math.sin(heading) * sp; pos.z += Math.cos(heading) * sp;
+    }
+    ph += dt * 5.2 * (0.6 + 0.4 * w);
+  }
+  history.push({ t: now, x: pos.x, z: pos.z, h: heading, ph });
+  while (history.length && history[0].t < now - 1.2) history.shift();
+
+  person.setOpacity(presence);
+  person.update(poseAt(ph, now, w), pos.x, pos.z, heading);
+  ghosts.forEach((g, k) => {
+    const tt = now - (k + 1) * 0.15;
+    const hst = history.find((e) => e.t >= tt) || history[0];
+    g.setOpacity(presence * w * GHOST_O[k] * 2);
+    if (hst) g.update(poseAt(hst.ph, tt, w), hst.x, hst.z, hst.h);
+  });
+
+  const pil = presence * (1 - w);
+  pillar.visible = pillarCore.visible = pil > 0.01;
+  pillar.material.opacity = 0.3 * pil * (0.85 + 0.15 * Math.sin(now * 2));
+  pillarCore.material.opacity = 0.22 * pil;
+  pillar.position.set(pos.x, 0.98, pos.z); pillarCore.position.set(pos.x, 0.98, pos.z);
+
+  // floor: each tile listens to one WiFi subcarrier + glows near the person
+  const dev = D.dev || [], n = dev.length;
+  for (let k = 0; k < tileSm.length; k++) {
+    const v = n ? dev[tileSc[k] % n] : 0;
+    tileSm[k] += (v - tileSm[k]) * 0.25;
+    const dx = tilePos[k][0] - pos.x, dz = tilePos[k][1] - pos.z;
+    const near = Math.exp(-(dx * dx + dz * dz) / 1.4) * presence;
+    const g = 0.035 + tileSm[k] * 0.22 * (0.35 + w) + near * (0.25 + 0.35 * w);
+    tiles.setColorAt(k, col.setRGB(g * 0.33, g, g * 0.33));
+  }
+  tiles.instanceColor.needsUpdate = true;
+
+  // WiFi link + router waves react to activity
+  linkMat.opacity = 0.2 + 0.6 * w + (live ? 0.1 : 0);
+  waves.forEach((wv) => {
+    const f = ((now * 0.45 + wv.userData.off) % 1);
+    wv.scale.setScalar(0.3 + f * 6);
+    wv.material.opacity = (1 - f) * 0.05 * (live ? 1 : 0.3);
+  });
+  router.rotation.y += dt;
+  domeWire.rotation.y += dt * 0.05;
+
+  // HUD
+  let txt, c;
+  if (st === 'waiting') { txt = 'WAITING FOR ESP32…'; c = '#9aa'; }
+  else if (st === 'calibrating') { txt = `CALIBRATING · KEEP STILL ${D.calib_left}s`; c = '#9aa'; }
+  else if (motion) { txt = 'MOTION DETECTED'; c = '#ff3b3b'; }
+  else if (since < 20) { txt = 'PERSON STILL'; c = '#5fffd0'; }
+  else { txt = 'ROOM STILL'; c = '#3bff7a'; }
+  $status.textContent = txt; $status.style.color = c;
+  $fill.style.width = `${Math.min(ratio / 2, 1) * 100}%`;
+  $stats.innerHTML = `${Math.round(D.fps)} frames/s<br>RSSI ${D.rssi} dBm<br>signal ${D.score.toFixed(1)} / ${D.thr.toFixed(1)}`;
+
+  controls.update();
+  composer.render();
+}
+pickTarget();
+animate();
+</script>
+</body>
+</html>
