@@ -27,6 +27,7 @@ static const uint16_t REPLY_PORT  = 5001;  // Outgoing CSI frames to laptop
 static const uint8_t  MAX_SC      = 64;    // LLTF subcarrier cap
 
 #define ENABLE_CSI 1
+#define SCAN_NETWORKS 0  // Set to 1 to print visible 2.4 GHz networks on boot
 
 typedef struct {
   int8_t  rssi;
@@ -42,6 +43,7 @@ static volatile uint32_t csiCaptured = 0;
 static volatile uint32_t csiDropped = 0;
 static uint32_t udpRxCount = 0;
 static uint32_t lastCsiSeen = 0;
+static uint8_t  csiRearmTries = 0;
 static unsigned long lastRxMs = 0;
 static unsigned long lastCsiMs = 0;
 
@@ -89,6 +91,7 @@ static void connectWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);  // Disable modem sleep for steady CSI timing
 
+#if SCAN_NETWORKS
   Serial.println("[WiFi] Scanning 2.4 GHz networks...");
   int found = WiFi.scanNetworks();
   Serial.printf("[WiFi] Found %d networks:\n", found);
@@ -97,6 +100,7 @@ static void connectWiFi() {
                   WiFi.SSID(i).c_str(), WiFi.channel(i), WiFi.RSSI(i));
   }
   WiFi.scanDelete();
+#endif
 
   Serial.printf("[WiFi] Connecting to '%s'", WIFI_SSID);
   // Negotiate 802.11b/g (no HT/A-MPDU) so the router keeps sending clean LLTF frames.
@@ -224,15 +228,26 @@ void loop() {
                   haveLaptop ? laptopIP.toString().c_str() : "none");
   }
 
-  // Track CSI progress; if UDP pings arrive but CSI stalls >5s, re-arm CSI callback
+  // Track CSI progress; if UDP pings arrive but CSI stalls:
+  //   try 1 (after 3s): re-arm CSI callback
+  //   try 2 (after 3s more): hard restart to reset the WiFi PHY/CSI DMA engine
   if (csiCaptured != lastCsiSeen) {
     lastCsiSeen = csiCaptured;
     lastCsiMs = millis();
-  } else if (haveLaptop && (millis() - lastRxMs < 2000) && (millis() - lastCsiMs > 5000)) {
-    Serial.println("[WDG] CSI stalled while UDP alive, re-arming CSI...");
-    esp_wifi_set_csi(false);
-    initCSI();
-    lastCsiMs = millis();
+    csiRearmTries = 0;
+  } else if (haveLaptop && (millis() - lastRxMs < 2000) && (millis() - lastCsiMs > 3000)) {
+    csiRearmTries++;
+    if (csiRearmTries == 1) {
+      Serial.println("[WDG] CSI stalled while UDP alive, re-arming CSI...");
+      esp_wifi_set_csi(false);
+      initCSI();
+      lastCsiMs = millis();
+    } else {
+      Serial.println("[WDG] CSI still stalled after re-arm, restarting ESP32 to reset PHY/DMA...");
+      Serial.flush();
+      delay(50);
+      ESP.restart();
+    }
   }
 
   // Watchdog: if streaming stalled (no UDP pings for >6s), refresh WiFi + CSI
