@@ -77,6 +77,12 @@ def main() -> None:
                 rate_t, rate_n = now, total
 
             out = {"fps": round(fps, 1)}
+            if not snap or (now - snap[-1][0]) > 2.5:
+                out.update(state="waiting")
+                with pub_lock:
+                    pub.update(out)
+                continue
+
             metrics = compute_metrics(snap, DEFAULT_WINDOW)
             if metrics is None:
                 out.update(state="waiting")

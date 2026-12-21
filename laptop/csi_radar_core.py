@@ -14,9 +14,9 @@ import numpy as np
 
 PING_PORT = 5000
 CSI_PORT = 5001
-DEFAULT_RATE_HZ = 100
-DEFAULT_WINDOW = 100       # frames per motion score (~1 s at 100 Hz)
-DEFAULT_HISTORY = 500      # frames retained for heatmap (~5 s)
+DEFAULT_RATE_HZ = 50
+DEFAULT_WINDOW = 60        # frames per motion score (~1.2 s at 50 Hz)
+DEFAULT_HISTORY = 300      # frames retained for heatmap (~6 s)
 DEFAULT_CALIB_S = 10.0     # still-room calibration duration
 DEFAULT_HOLD_S = 1.5       # motion state hold time
 DEFAULT_SENSITIVITY = 4.0  # lower = more sensitive
