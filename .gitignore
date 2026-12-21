@@ -1,0 +1,21 @@
+# Secrets (never commit real WiFi credentials)
+firmware/esp32_csi_radar/secrets.h
+**/secrets.h
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Arduino / build outputs
+build/
+*.bin
+*.elf
+*.map
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
