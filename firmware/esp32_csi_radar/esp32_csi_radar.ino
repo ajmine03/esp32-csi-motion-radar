@@ -37,10 +37,13 @@ typedef struct {
 static QueueHandle_t csiQueue = nullptr;
 static uint8_t routerMac[6] = {0};
 static volatile bool macReady = false;
+static volatile uint32_t csiRaw = 0;
 static volatile uint32_t csiCaptured = 0;
 static volatile uint32_t csiDropped = 0;
 static uint32_t udpRxCount = 0;
+static uint32_t lastCsiSeen = 0;
 static unsigned long lastRxMs = 0;
+static unsigned long lastCsiMs = 0;
 
 static WiFiUDP udp;
 static IPAddress laptopIP;
@@ -50,6 +53,7 @@ static unsigned long lastStatsMs = 0;
 // Runs in the WiFi driver task (not a hardware ISR): keep fast, non-blocking, and free of Serial/UDP I/O.
 static void csi_cb(void* ctx, wifi_csi_info_t* info) {
   (void)ctx;
+  csiRaw++;
   if (!info || !info->buf || !macReady || !csiQueue) return;
   if (memcmp(info->mac, routerMac, 6) != 0) return;
 
@@ -208,13 +212,25 @@ void loop() {
   // Periodic health log every 5 seconds
   if (millis() - lastStatsMs >= 5000) {
     lastStatsMs = millis();
-    Serial.printf("[STAT] IP=%s RSSI=%d udp_rx=%lu csi_rx=%lu csi_drop=%lu laptop=%s\n",
+    Serial.printf("[STAT] IP=%s RSSI=%d udp_rx=%lu csi_raw=%lu csi_rx=%lu csi_drop=%lu laptop=%s\n",
                   WiFi.localIP().toString().c_str(),
                   WiFi.RSSI(),
                   static_cast<unsigned long>(udpRxCount),
+                  static_cast<unsigned long>(csiRaw),
                   static_cast<unsigned long>(csiCaptured),
                   static_cast<unsigned long>(csiDropped),
                   haveLaptop ? laptopIP.toString().c_str() : "none");
+  }
+
+  // Track CSI progress; if UDP pings arrive but CSI stalls >2s, re-arm CSI callback
+  if (csiCaptured != lastCsiSeen) {
+    lastCsiSeen = csiCaptured;
+    lastCsiMs = millis();
+  } else if (haveLaptop && (millis() - lastRxMs < 2000) && (millis() - lastCsiMs > 2000)) {
+    Serial.println("[WDG] CSI stalled while UDP alive, re-arming CSI...");
+    esp_wifi_set_csi(false);
+    initCSI();
+    lastCsiMs = millis();
   }
 
   // Watchdog: if streaming stalled (no UDP pings for >6s), refresh WiFi + CSI
